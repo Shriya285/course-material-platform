@@ -1,0 +1,7 @@
+.env
+.venv/
+__pycache__/
+.DS_Store
+student_portal_2/assignments/
+student_portal_2/course_materials/
+student_portal_2/submissions/

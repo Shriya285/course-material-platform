@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% from "macros.html" import csrf %}
+{% block title %}Enroll Students{% endblock %}
+{% block content %}
+<form method="post" class="card stack narrow">
+  {{ csrf() }}
+  <label>Student
+    <select name="student_id" required>
+      {% for s in students %}<option value="{{ s.srn }}">{{ s.name }} ({{ s.srn }})</option>{% endfor %}
+    </select>
+  </label>
+  <label>Course
+    <select name="course_id" id="course" required>
+      {% for c in courses %}<option value="{{ c.course_id }}">{{ c.course_name }} ({{ c.course_id }})</option>{% endfor %}
+    </select>
+  </label>
+  <label>Faculty <select name="faculty_id" id="faculty" required></select></label>
+  <p class="muted" id="no-faculty" hidden>No faculty assigned to this course.</p>
+  <button class="button">Enroll student</button>
+</form>
+<script>
+  const byCourse = {{ course_faculty|tojson }};
+  const course = document.getElementById('course');
+  const faculty = document.getElementById('faculty');
+  function showFaculty() {
+    const list = byCourse[course.value] || [];
+    faculty.replaceChildren(...list.map(f => new Option(f.name, f.id)));
+    document.getElementById('no-faculty').hidden = list.length > 0;
+  }
+  course.addEventListener('change', showFaculty);
+  showFaculty();
+</script>
+{% endblock %}

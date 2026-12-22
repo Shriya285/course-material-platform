@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% from "macros.html" import csrf, empty, course_picker %}
+{% block title %}Upload Material{% endblock %}
+{% block content %}
+{% if courses %}
+<form method="post" enctype="multipart/form-data" class="card stack narrow">
+  {{ csrf() }}
+  <label>Course
+    <select name="course_id">{% for c in courses %}<option value="{{ c.course_id }}">{{ c.course_name }} ({{ c.course_id }})</option>{% endfor %}</select>
+  </label>
+  <label>Material title <input name="title" maxlength="100" required></label>
+  <label>File (PDF, DOCX or PPTX) <input type="file" name="file" accept=".pdf,.docx,.pptx" required></label>
+  <button class="button">Upload</button>
+</form>
+{% if materials %}
+<div class="card table-wrap">
+  <table>
+    <thead><tr><th>Title</th><th>Course</th><th>Uploaded</th><th></th></tr></thead>
+    <tbody>
+      {% for m in materials %}
+      <tr><td>{{ m.title }}</td><td>{{ m.course_name }}</td><td>{{ m.upload_date|datetime }}</td>
+          <td><a href="{{ url_for('download_material', material_id=m.material_id) }}">Download</a></td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% else %}{{ empty("You are not assigned to any courses.") }}{% endif %}
+{% endblock %}

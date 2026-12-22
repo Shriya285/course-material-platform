@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% from "macros.html" import empty, course_picker %}
+{% block title %}All Submissions{% endblock %}
+{% block content %}
+{% if courses %}
+<form class="card filters">{{ course_picker(courses, course) }}<noscript><button class="button">Show</button></noscript></form>
+<div class="stats">
+  <div class="card"><span class="muted">Total assignments</span><strong>{{ stats.assignments }}</strong></div>
+  <div class="card"><span class="muted">Total submissions</span><strong>{{ stats.submissions }}</strong></div>
+  <div class="card"><span class="muted">Average grade</span><strong>{{ stats.average }}</strong></div>
+</div>
+{% if rows %}
+<div class="actions"><a class="button ghost" href="{{ url_for('download_submissions_csv', course_id=course.course_id) }}">Download CSV</a></div>
+<div class="card table-wrap">
+  <table>
+    <thead><tr><th>Assignment</th><th>Student</th><th>Deadline</th><th>Submitted</th><th>Grade</th><th>Feedback</th></tr></thead>
+    <tbody>
+      {% for r in rows %}
+      <tr><td>{{ r.assignment_title }}</td><td>{{ r.student_name }}</td><td>{{ r.deadline|datetime }}</td>
+          <td>{% if r.submission_date %}{{ r.submission_date|datetime }}{% else %}<span class="badge warn">Not submitted</span>{% endif %}</td>
+          <td>{{ r.grade|grade }}</td><td>{{ r.feedback or '' }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}{{ empty("Nothing to show: this course needs at least one assignment and one of your students.") }}{% endif %}
+{% else %}{{ empty("You are not assigned to any courses.") }}{% endif %}
+{% endblock %}

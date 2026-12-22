@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Sign in{% endblock %}
+{% block anonymous %}
+<div class="login">
+  <section class="hero">
+    <div class="brand"><span class="logo">SP</span> Student Portal</div>
+    <h1>Courses, assignments and grades in one place.</h1>
+    <p>Admins manage users and enrollment. Faculty share material and grade work. Students keep up with deadlines.</p>
+  </section>
+  <section class="signin">
+    <form method="post" class="stack">
+      <h2>Sign in</h2>
+      {% include "flashes.html" %}
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <fieldset class="segmented">
+        <legend>Role</legend>
+        {% for value in ['student', 'faculty', 'admin'] %}
+        <label><input type="radio" name="role" value="{{ value }}" {% if role == value %}checked{% endif %}><span>{{ value|title }}</span></label>
+        {% endfor %}
+      </fieldset>
+      <label>User ID <input name="user_id" autocomplete="username" required autofocus></label>
+      <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+      <button class="button">Sign in</button>
+    </form>
+  </section>
+</div>
+{% endblock %}

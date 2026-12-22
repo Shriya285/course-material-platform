@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% from "macros.html" import empty, course_picker %}
+{% block title %}View Students{% endblock %}
+{% block content %}
+{% if courses %}
+<form class="card filters">{{ course_picker(courses, course) }}<noscript><button class="button">Show</button></noscript></form>
+{% if students %}
+<div class="card table-wrap">
+  <table>
+    <thead><tr><th>SRN</th><th>Name</th><th>Semester</th><th>Branch</th><th>Section</th></tr></thead>
+    <tbody>
+      {% for s in students %}
+      <tr><td>{{ s.srn }}</td><td>{{ s.name }}</td><td>{{ s.semester }}</td><td>{{ s.branch }}</td><td>{{ s.section }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}{{ empty("No students enrolled with you in this course.") }}{% endif %}
+{% else %}{{ empty("You are not assigned to any courses.") }}{% endif %}
+{% endblock %}

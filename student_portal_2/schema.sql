@@ -24,7 +24,7 @@ CREATE TABLE students (
 CREATE TABLE courses (
     course_id VARCHAR(20) PRIMARY KEY,
     course_name VARCHAR(100) NOT NULL,
-    faculty_id VARCHAR(50) NOT NULL,
+    faculty_id VARCHAR(50),  -- first faculty assigned; all assignments are in course_faculty
     FOREIGN KEY (faculty_id) REFERENCES users(user_id)
 );
 
@@ -32,11 +32,14 @@ CREATE TABLE courses (
 CREATE TABLE student_courses (
     srn VARCHAR(50),
     course_id VARCHAR(20),
+    faculty_id VARCHAR(50),
     PRIMARY KEY (srn, course_id),
     FOREIGN KEY (srn) REFERENCES students(srn),
-    FOREIGN KEY (course_id) REFERENCES courses(course_id)
+    FOREIGN KEY (course_id) REFERENCES courses(course_id),
+    FOREIGN KEY (faculty_id) REFERENCES users(user_id)
 );
 
+-- Course_Faculty table (which faculty teach which course)
 CREATE TABLE course_faculty (
     course_id VARCHAR(20),
     faculty_id VARCHAR(50),
@@ -87,7 +90,7 @@ CREATE TABLE chat_messages (
     FOREIGN KEY (receiver_id) REFERENCES users(user_id)
 );
 
--- Add a new table for assignment submissions
+-- Assignment_Submissions table
 CREATE TABLE assignment_submissions (
     submission_id INT AUTO_INCREMENT PRIMARY KEY,
     assignment_id INT NOT NULL,
@@ -96,42 +99,9 @@ CREATE TABLE assignment_submissions (
     file_path VARCHAR(255),
     grade DECIMAL(5,2),
     feedback TEXT,
+    UNIQUE (assignment_id, student_id),
     FOREIGN KEY (assignment_id) REFERENCES assignments(assignment_id),
     FOREIGN KEY (student_id) REFERENCES students(srn)
 );
--- Add faculty_id column to student_courses table
-ALTER TABLE student_courses ADD COLUMN faculty_id VARCHAR(50);
-ALTER TABLE student_courses ADD FOREIGN KEY (faculty_id) REFERENCES users(user_id);
--- Create course_faculty table if it doesn't exist
-CREATE TABLE IF NOT EXISTS course_faculty (
-    course_id VARCHAR(20),
-    faculty_id VARCHAR(50),
-    PRIMARY KEY (course_id, faculty_id),
-    FOREIGN KEY (course_id) REFERENCES courses(course_id),
-    FOREIGN KEY (faculty_id) REFERENCES users(user_id)
-);
 
--- Add is_google_form column to assignments table if it doesn't exist
--- Add an 'is_google_form' column to the assignments table
--- ALTER TABLE assignments ADD COLUMN is_google_form BOOLEAN DEFAULT FALSE;
-
--- Insert initial data
-INSERT INTO users (user_id, password, role, name, email)
-VALUES('ADMIN001', SHA2('admin123', 256), 'admin', 'Admin', 'admin@gmail.com');
-
-INSERT INTO users (user_id, password, role, name, email)
-VALUES 
-('admin1', SHA2('password123', 256), 'admin', 'John Doe', 'john.doe@example.com'),
-('admin2', SHA2('securepass456', 256), 'admin', 'Jane Smith', 'jane.smith@example.com'),
-('admin3', SHA2('adminpass789', 256), 'admin', 'Bob Johnson', 'bob.johnson@example.com');
--- INSERT INTO users (user_id, password, role, name, email)
--- VALUES ('FACULTY1', SHA2('faculty_password', 256), 'faculty', 'John Doe', 'john.doe@example.com');
-
--- -- Now insert the course into the courses table
--- INSERT INTO courses (course_id, course_name, faculty_id)
--- VALUES ('UE22CS351A', 'Database Management System', 'FACULTY1');
--- Add faculty_id column to student_courses table if it doesn't exist
-ALTER TABLE student_courses ADD COLUMN faculty_id VARCHAR(50);
-ALTER TABLE student_courses ADD FOREIGN KEY (faculty_id) REFERENCES users(user_id);
-
-
+-- Accounts are created by seed.py (demo data) so that passwords are stored as salted hashes.

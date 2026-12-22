@@ -1,1124 +1,870 @@
-import streamlit as st
-import mysql.connector
-from mysql.connector import Error
-import hashlib
+import csv
+import io
 import os
+import secrets
 from datetime import datetime
-from typing import List, Dict, Optional
-import pandas as pd
+from functools import wraps
+from typing import Dict, List, Optional
+
+import mysql.connector
+from dotenv import load_dotenv
+from flask import (Flask, Response, abort, flash, g, redirect, render_template,
+                   request, send_from_directory, session, url_for)
+from mysql.connector import Error, IntegrityError
+from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+MATERIAL_TYPES = {"pdf", "docx", "pptx"}
+ASSIGNMENT_TYPES = {"pdf", "docx"}
+MAX_GRADE = 10
 
 
-# Database connection
+# ---------------------------------------------------------------------------
+# Database
+# ---------------------------------------------------------------------------
 def get_db_connection():
-    try:
-        connection = mysql.connector.connect(
-            host="localhost",
-            user="root",
-            password="REMOVED",
-            database="student_portal_db"
-        )
-        return connection
-    except Error as e:
-        st.error(f"Error connecting to MySQL database: {e}")
-        return None
+    return mysql.connector.connect(
+        host=os.environ.get("DB_HOST", "localhost"),
+        port=int(os.environ.get("DB_PORT", 3306)),
+        user=os.environ.get("DB_USER", "root"),
+        password=os.environ.get("DB_PASSWORD", ""),
+        database=os.environ.get("DB_NAME", "student_portal_db"),
+    )
 
-# Password hashing
-def hash_password(password):
-    return hashlib.sha256(password.encode()).hexdigest()
 
-# User authentication
-def authenticate_user(user_id, password):
-    conn = get_db_connection()
-    if not conn:
-        return None
+def db():
+    """One connection per request, closed automatically."""
+    if "db" not in g:
+        g.db = get_db_connection()
+    return g.db
 
-    try:
-        cursor = conn.cursor(dictionary=True)
-        cursor.execute("SELECT * FROM users WHERE user_id = %s", (user_id,))
-        user = cursor.fetchone()
 
-        if user and user['password'] == hash_password(password):
-            return user
-        return None
-    finally:
-        cursor.close()
+@app.teardown_appcontext
+def close_db(_error):
+    conn = g.pop("db", None)
+    if conn is not None:
         conn.close()
 
-# User creation
-def create_user(user_id: str, password: str, role: str, name: str, email: str, 
-                semester: Optional[int] = None, branch: Optional[str] = None, 
-                section: Optional[str] = None, courses: Optional[List[Dict[str, str]]] = None) -> bool:
-    conn = get_db_connection()
-    if not conn:
-        return False
 
+def query(sql, params=()):
+    cursor = db().cursor(dictionary=True)
     try:
-        cursor = conn.cursor()
-        hashed_password = hash_password(password)
+        cursor.execute(sql, params)
+        return cursor.fetchall()
+    finally:
+        cursor.close()
 
-        # Insert into users table
-        cursor.execute("""
-            INSERT INTO users (user_id, password, role, name, email)
-            VALUES (%s, %s, %s, %s, %s)
-        """, (user_id, hashed_password, role, name, email))
 
-        # If the role is 'student', insert into the students table
-        if role == 'student':
-            cursor.execute("""
-                INSERT INTO students (srn, semester, branch, section)
-                VALUES (%s, %s, %s, %s)
-            """, (user_id, semester, branch, section))
+def query_one(sql, params=()):
+    rows = query(sql, params)
+    return rows[0] if rows else None
 
-        # If the role is 'faculty', insert courses and link them to the faculty
-        elif role == 'faculty' and courses:
-            for course in courses:
-                # Insert the course
-                cursor.execute("""
-                    INSERT INTO courses (course_id, course_name, faculty_id)
-                    VALUES (%s, %s, %s)
-                """, (course['course_id'], course['course_name'], user_id))
-                
-                # Link the course to the faculty in the course_faculty table
-                cursor.execute("""
-                    INSERT INTO course_faculty (course_id, faculty_id)
-                    VALUES (%s, %s)
-                """, (course['course_id'], user_id))
 
+def execute(*statements):
+    """Run (sql, params) pairs in a single transaction."""
+    conn = db()
+    cursor = conn.cursor()
+    try:
+        for sql, params in statements:
+            cursor.execute(sql, params)
         conn.commit()
-        return True
-    except Error as e:
-        st.error(f"Error creating user: {e}")
+    except Error:
         conn.rollback()
-        return False
+        raise
     finally:
         cursor.close()
-        conn.close()
 
 
-# Admin Dashboard
-def show_admin_dashboard():
-    st.header("Admin Dashboard")
-    
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(["Register User", "Manage Users", "View Enrollments", "Enroll Students", "Courses and Faculty"])
-    
-    with tab1:
-        register_user()
-    
-    with tab2:
-        manage_users()
-    
-    with tab3:
-        view_enrollments()
-    
-    with tab4:
-        enroll_student()
-    
-    with tab5:
-        show_courses_and_faculty()
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+def hash_password(password):
+    """Salted and deliberately slow. The result stores the method, salt and hash together."""
+    return generate_password_hash(password, method="pbkdf2:sha256")
 
-# Register User
-def register_user():
-    st.subheader("Register New User")
-    role = st.selectbox("Role", ["Student", "Faculty", "Admin"], key="register_user_role")
-    name = st.text_input("Name", key="register_user_name")
-    email = st.text_input("Email", key="register_user_email")
-    user_id = st.text_input("User ID", key="register_user_id")
-    password = st.text_input("Password", type="password", key="register_user_password")
 
-    # If the role is 'student', ask for additional details
-    semester = branch = section = None
-    if role == "Student":
-        semester = st.number_input("Semester", min_value=1, max_value=8, step=1, key="register_user_semester")
-        branch = st.text_input("Branch", key="register_user_branch")
-        section = st.text_input("Section", key="register_user_section")
-    
-    # If the role is 'Faculty', ask for course details
-    courses: List[Dict[str, str]] = []
-    if role == 'Faculty':
-        st.subheader("Add Courses")
-        num_courses = st.number_input("Number of courses", min_value=1, max_value=5, value=1, step=1)
-        for i in range(num_courses):
-            col1, col2 = st.columns(2)
-            with col1:
-                course_id = st.text_input(f"Course ID #{i+1}", key=f"course_id_{i}")
-            with col2:
-                course_name = st.text_input(f"Course Name #{i+1}", key=f"course_name_{i}")
-            if course_id and course_name:
-                courses.append({"course_id": course_id, "course_name": course_name})
-    
-    if st.button("Register User", key="register_user_button"):
-        if create_user(user_id, password, role.lower(), name, email, semester, branch, section, courses):
-            st.success("User registered successfully!")
-        else:
-            st.error("Failed to register user.")
+def authenticate_user(user_id, password):
+    user = query_one("SELECT * FROM users WHERE user_id = %s", (user_id,))
+    if user and check_password_hash(user["password"], password):
+        return user
+    return None
 
-def manage_users():
-    st.subheader("Manage Users")
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-    cursor.execute("SELECT user_id, role, name, email FROM users")
-    users = cursor.fetchall()
-    cursor.close()
-    conn.close()
 
-    st.table(users)
-def view_enrollments():
-    st.subheader("View Enrollments")
-    conn = get_db_connection()
-    if not conn:
-        st.error("Failed to connect to the database.")
+@app.before_request
+def load_user_and_check_csrf():
+    if request.endpoint == "static":
         return
+    g.user = None
+    if "user_id" in session:
+        g.user = query_one("SELECT user_id, role, name, email FROM users WHERE user_id = %s",
+                           (session["user_id"],))
+    if request.method == "POST":
+        token = session.get("csrf_token", "")
+        sent = request.form.get("csrf_token", "")
+        if not token or not secrets.compare_digest(token.encode(), sent.encode()):
+            abort(400, "Your session expired. Go back, refresh the page and try again.")
 
-    try:
-        cursor = conn.cursor(dictionary=True)
-        cursor.execute("""
-            SELECT 
-                s.srn, 
-                u.name AS student_name, 
-                c.course_id,
-                c.course_name, 
-                f.name AS faculty_name,
-                s.semester, 
-                s.branch, 
-                s.section
-            FROM student_courses sc
-            JOIN students s ON sc.srn = s.srn
-            JOIN users u ON s.srn = u.user_id
-            JOIN courses c ON sc.course_id = c.course_id
-            JOIN users f ON sc.faculty_id = f.user_id
-            ORDER BY c.course_name, u.name
-        """)
-        enrollments = cursor.fetchall()
 
-        if not enrollments:
-            st.warning("No enrollments found.")
-        else:
-            # Group enrollments by course
-            enrollments_by_course = {}
-            for enrollment in enrollments:
-                course_id = enrollment['course_id']
-                if course_id not in enrollments_by_course:
-                    enrollments_by_course[course_id] = {
-                        'course_name': enrollment['course_name'],
-                        'faculty_name': enrollment['faculty_name'],
-                        'students': []
-                    }
-                enrollments_by_course[course_id]['students'].append({
-                    'srn': enrollment['srn'],
-                    'name': enrollment['student_name'],
-                    'semester': enrollment['semester'],
-                    'branch': enrollment['branch'],
-                    'section': enrollment['section']
-                })
+def csrf_token():
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_hex(16)
+    return session["csrf_token"]
 
-            # Display enrollments
-            for course_id, course_data in enrollments_by_course.items():
-                with st.expander(f"{course_data['course_name']} ({course_id})"):
-                    st.write(f"**Faculty:** {course_data['faculty_name']}")
-                    st.write("**Enrolled Students:**")
-                    student_data = [
-                        {
-                            "SRN": student['srn'],
-                            "Name": student['name'],
-                            "Semester": student['semester'],
-                            "Branch": student['branch'],
-                            "Section": student['section']
-                        } for student in course_data['students']
-                    ]
-                    st.table(student_data)
 
-    except mysql.connector.Error as e:
-        st.error(f"An error occurred while fetching enrollments: {e}")
-    finally:
-        if cursor:
-            cursor.close()
-        if conn:
-            conn.close()
+def login_required(*roles):
+    def decorator(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            if g.user is None:
+                return redirect(url_for("login"))
+            if roles and g.user["role"] not in roles:
+                abort(403)
+            return view(*args, **kwargs)
+        return wrapped
+    return decorator
 
-# Get all students
+
+# ---------------------------------------------------------------------------
+# Files
+# ---------------------------------------------------------------------------
+def has_allowed_type(filename, allowed):
+    return "." in filename and filename.rsplit(".", 1)[1].lower() in allowed
+
+
+def save_upload(file, folder, prefix):
+    """Save an upload without overwriting anything; returns the path stored in the database."""
+    os.makedirs(os.path.join(BASE_DIR, folder), exist_ok=True)
+    name = secure_filename(file.filename) or "file"
+    stem, ext = os.path.splitext(name)
+    stem = stem[:80]
+    path = f"{folder}/{prefix}_{stem}{ext}"
+    if os.path.exists(os.path.join(BASE_DIR, path)):
+        path = f"{folder}/{prefix}_{stem}_{secrets.token_hex(3)}{ext}"
+    file.save(os.path.join(BASE_DIR, path))
+    return path
+
+
+def remove_upload(path):
+    if path:
+        try:
+            os.remove(os.path.join(BASE_DIR, path))
+        except FileNotFoundError:
+            pass
+
+
+def send_upload(path, folder):
+    if not path or os.path.dirname(path) != folder:
+        abort(404)
+    return send_from_directory(os.path.join(BASE_DIR, folder), os.path.basename(path),
+                               as_attachment=True)
+
+
+# ---------------------------------------------------------------------------
+# Shared lookups
+# ---------------------------------------------------------------------------
 def get_all_students():
-    conn = get_db_connection()
-    if not conn:
-        return []
-    
-    try:
-        cursor = conn.cursor(dictionary=True)
-        cursor.execute("SELECT srn, name FROM students JOIN users ON students.srn = users.user_id")
-        students = cursor.fetchall()
-        return students
-    finally:
-        cursor.close()
-        conn.close()
+    return query("SELECT srn, name FROM students JOIN users ON students.srn = users.user_id ORDER BY name")
 
-# Get all courses
+
 def get_all_courses():
-    conn = get_db_connection()
-    if not conn:
-        return []
-    
-    try:
-        cursor = conn.cursor(dictionary=True)
-        cursor.execute("SELECT course_id, course_name FROM courses")
-        courses = cursor.fetchall()
-        return courses
-    finally:
-        cursor.close()
-        conn.close()
-
-def get_faculty_for_course(course_id):
-    conn = get_db_connection()
-    if not conn:
-        return []
-    
-    try:
-        cursor = conn.cursor(dictionary=True)
-        cursor.execute("""
-            SELECT u.user_id, u.name 
-            FROM course_faculty cf
-            JOIN users u ON cf.faculty_id = u.user_id
-            WHERE cf.course_id = %s
-        """, (course_id,))
-        faculty = cursor.fetchall()
-        return faculty
-    finally:
-        cursor.close()
-        conn.close()
+    return query("SELECT course_id, course_name FROM courses ORDER BY course_name")
 
 
-def enroll_student():
-    st.subheader("Enroll Student in a Course")
-    
-    students = get_all_students()
-    courses = get_all_courses()
-    
-    student = st.selectbox("Select Student", options=students, format_func=lambda x: f"{x['name']} ({x['srn']})", key="enroll_student_select")
-    course = st.selectbox("Select Course", options=courses, format_func=lambda x: f"{x['course_name']} ({x['course_id']})", key="enroll_course_select")
-    
-    if course:
-        faculty_options = get_faculty_for_course(course['course_id'])
-        if faculty_options:
-            faculty = st.selectbox("Select Faculty", options=faculty_options, format_func=lambda x: x['name'], key="enroll_faculty_select")
+def get_all_faculty():
+    return query("SELECT user_id, name FROM users WHERE role = 'faculty' ORDER BY name")
+
+
+def get_faculty_courses(faculty_id):
+    return query("""
+        SELECT c.course_id, c.course_name
+        FROM courses c
+        JOIN course_faculty cf ON c.course_id = cf.course_id
+        WHERE cf.faculty_id = %s
+        ORDER BY c.course_name
+    """, (faculty_id,))
+
+
+def selected(rows, key, arg):
+    """The row picked in the ?arg= dropdown, or the first one."""
+    wanted = request.values.get(arg)
+    return next((r for r in rows if str(r[key]) == wanted), rows[0] if rows else None)
+
+
+# ---------------------------------------------------------------------------
+# Login and navigation
+# ---------------------------------------------------------------------------
+NAVIGATION = {
+    "admin": [
+        ("register_user", "Register User"),
+        ("manage_users", "Manage Users"),
+        ("view_enrollments", "Enrollments"),
+        ("enroll_student", "Enroll Students"),
+        ("courses_and_faculty", "Courses and Faculty"),
+    ],
+    "student": [
+        ("enrolled_courses", "Courses"),
+        ("timetable", "Timetable"),
+        ("assignments", "Assignments"),
+        ("course_materials", "Course Materials"),
+        ("chat", "Chat"),
+        ("notifications", "Notifications"),
+    ],
+    "faculty": [
+        ("upload_course_material", "Upload Material"),
+        ("upload_assignment", "Upload Assignment"),
+        ("view_enrolled_students", "View Students"),
+        ("grade_assignments", "Grade Assignments"),
+        ("view_all_submissions", "All Submissions"),
+        ("chat", "Chat"),
+    ],
+}
+
+
+@app.context_processor
+def layout_context():
+    user = g.get("user")
+    unread = 0
+    if user and user["role"] == "student":
+        unread = query_one("SELECT COUNT(*) AS n FROM notifications WHERE user_id = %s AND is_read = FALSE",
+                           (user["user_id"],))["n"]
+    return {
+        "user": user,
+        "navigation": NAVIGATION.get(user["role"], []) if user else [],
+        "unread_count": unread,
+    }
+
+
+app.jinja_env.globals["csrf_token"] = csrf_token  # global so imported macros can use it
+
+
+@app.template_filter("datetime")
+def format_datetime(value):
+    return value.strftime("%d %b %Y, %I:%M %p") if value else ""
+
+
+@app.template_filter("grade")
+def format_grade(value):
+    return "" if value is None else f"{float(value):g}"
+
+
+@app.route("/")
+def index():
+    if g.user is None:
+        return redirect(url_for("login"))
+    return redirect(url_for(NAVIGATION[g.user["role"]][0][0]))
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    role = request.form.get("role", "student")
+    if request.method == "POST":
+        user = authenticate_user(request.form.get("user_id", "").strip(), request.form.get("password", ""))
+        if user and user["role"] == role:
+            session.clear()
+            session["user_id"] = user["user_id"]
+            return redirect(url_for("index"))
+        flash("Invalid credentials or role mismatch.", "error")
+    return render_template("login.html", role=role)
+
+
+@app.post("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+# ---------------------------------------------------------------------------
+# Admin
+# ---------------------------------------------------------------------------
+def create_user(user_id: str, password: str, role: str, name: str, email: str,
+                semester: Optional[int] = None, branch: Optional[str] = None,
+                section: Optional[str] = None, courses: Optional[List[Dict[str, str]]] = None):
+    statements = [("""
+        INSERT INTO users (user_id, password, role, name, email)
+        VALUES (%s, %s, %s, %s, %s)
+    """, (user_id, hash_password(password), role, name, email))]
+
+    if role == "student":
+        statements.append(("""
+            INSERT INTO students (srn, semester, branch, section)
+            VALUES (%s, %s, %s, %s)
+        """, (user_id, semester, branch, section)))
+    elif role == "faculty":
+        for course in courses or []:
+            # A course that already exists is kept; the new faculty is just linked to it.
+            statements.append(("""
+                INSERT INTO courses (course_id, course_name, faculty_id)
+                VALUES (%s, %s, %s)
+                ON DUPLICATE KEY UPDATE faculty_id = COALESCE(faculty_id, %s)
+            """, (course["course_id"], course["course_name"], user_id, user_id)))
+            statements.append(("INSERT INTO course_faculty (course_id, faculty_id) VALUES (%s, %s)",
+                               (course["course_id"], user_id)))
+    execute(*statements)
+
+
+@app.route("/admin/register", methods=["GET", "POST"])
+@login_required("admin")
+def register_user():
+    if request.method == "POST":
+        form = {key: value.strip() for key, value in request.form.items() if key != "password"}
+        password = request.form.get("password", "")
+        role = form.get("role")
+        semester = branch = section = None
+        courses = []
+        required = [form.get("name"), form.get("email"), form.get("user_id"), password]
+        if role == "student":
+            semester = request.form.get("semester", type=int)
+            branch, section = form.get("branch"), form.get("section")
+            required += [semester and 1 <= semester <= 8, branch, section]
+        elif role == "faculty":
+            pairs = zip(request.form.getlist("course_id"), request.form.getlist("course_name"))
+            unique = {cid.strip(): cname.strip() for cid, cname in pairs if cid.strip() and cname.strip()}
+            courses = [{"course_id": cid, "course_name": cname} for cid, cname in unique.items()]
+
+        if role not in NAVIGATION or not all(required):
+            flash("Please fill in every required field.", "error")
         else:
-            st.warning("No faculty assigned to this course.")
-            faculty = None
-    else:
-        faculty = None
-    
-    if st.button("Enroll Student", key="enroll_student_button"):
-        if student and course and faculty:
-            if enroll_in_course(student['srn'], course['course_id'], faculty['user_id']):
-                st.success(f"Student {student['name']} enrolled in course {course['course_name']} under faculty {faculty['name']}!")
-            else:
-                st.error("Failed to enroll student in the course.")
-        else:
-            st.error("Please select a student, course, and faculty.")
+            try:
+                create_user(form["user_id"], password, role, form["name"], form["email"],
+                            semester, branch, section, courses)
+                flash(f"{form['name']} registered successfully.", "success")
+                return redirect(url_for("register_user"))
+            except IntegrityError:
+                flash("That User ID or email is already registered.", "error")
+            except Error as e:
+                flash(f"Error creating user: {e.msg}", "error")
+    return render_template("admin/register.html", form=request.form)
+
+
+@app.route("/admin/users")
+@login_required("admin")
+def manage_users():
+    users = query("SELECT user_id, role, name, email FROM users ORDER BY role, name")
+    return render_template("admin/users.html", users=users)
+
+
+@app.route("/admin/enrollments")
+@login_required("admin")
+def view_enrollments():
+    enrollments = query("""
+        SELECT s.srn, u.name AS student_name, c.course_id, c.course_name,
+               f.name AS faculty_name, s.semester, s.branch, s.section
+        FROM student_courses sc
+        JOIN students s ON sc.srn = s.srn
+        JOIN users u ON s.srn = u.user_id
+        JOIN courses c ON sc.course_id = c.course_id
+        LEFT JOIN users f ON sc.faculty_id = f.user_id
+        ORDER BY c.course_name, f.name, u.name
+    """)
+    # One group per course and faculty, since a course can have several faculty.
+    groups = {}
+    for row in enrollments:
+        groups.setdefault((row["course_id"], row["course_name"], row["faculty_name"]), []).append(row)
+    return render_template("admin/enrollments.html", groups=groups)
+
 
 def enroll_in_course(student_id, course_id, faculty_id):
-    conn = get_db_connection()
-    if not conn:
-        return False
-    
-    try:
-        cursor = conn.cursor()
-        
-        # Check if the student is already enrolled in the course
-        cursor.execute("""
-            SELECT * FROM student_courses 
-            WHERE srn = %s AND course_id = %s
-        """, (student_id, course_id))
-        
-        if cursor.fetchone():
-            st.warning("Student is already enrolled in this course.")
-            return False
-        
-        # Insert the student into the student_courses table
-        cursor.execute("""
-            INSERT INTO student_courses (srn, course_id, faculty_id)
-            VALUES (%s, %s, %s)
-        """, (student_id, course_id, faculty_id))
-        
-        conn.commit()
-        return True
-    except Exception as e:
-        st.error(f"Error enrolling student: {e}")
-        return False
-    finally:
-        cursor.close()
-        conn.close()
+    if query_one("SELECT 1 FROM student_courses WHERE srn = %s AND course_id = %s", (student_id, course_id)):
+        flash("Student is already enrolled in this course.", "warning")
+    elif not query_one("SELECT 1 FROM course_faculty WHERE course_id = %s AND faculty_id = %s",
+                       (course_id, faculty_id)):
+        flash("That faculty member does not teach this course.", "error")
+    else:
+        execute(("INSERT INTO student_courses (srn, course_id, faculty_id) VALUES (%s, %s, %s)",
+                 (student_id, course_id, faculty_id)))
+        flash("Student enrolled.", "success")
 
-def show_courses_and_faculty():
-    st.subheader("Courses and Faculty")
-    
-    conn = get_db_connection()
-    if not conn:
-        st.error("Failed to connect to the database.")
-        return
 
-    try:
-        cursor = conn.cursor(dictionary=True)
-        
-        # Fetch all courses with their associated faculty
-        cursor.execute("""
-            SELECT c.course_id, c.course_name, GROUP_CONCAT(u.name SEPARATOR ', ') as faculty_names
-            FROM courses c
-            LEFT JOIN course_faculty cf ON c.course_id = cf.course_id
-            LEFT JOIN users u ON cf.faculty_id = u.user_id
-            GROUP BY c.course_id, c.course_name
-            ORDER BY c.course_name
-        """)
-        courses = cursor.fetchall()
-
-        if not courses:
-            st.write("No courses found.")
+@app.route("/admin/enroll", methods=["GET", "POST"])
+@login_required("admin")
+def enroll_student():
+    if request.method == "POST":
+        student_id = request.form.get("student_id")
+        course_id = request.form.get("course_id")
+        faculty_id = request.form.get("faculty_id")
+        if not (student_id and course_id and faculty_id):
+            flash("Please select a student, course and faculty.", "error")
         else:
-            # Display courses and faculty
-            for course in courses:
-                with st.expander(f"{course['course_name']} ({course['course_id']})"):
-                    st.write(f"**Course ID:** {course['course_id']}")
-                    st.write(f"**Course Name:** {course['course_name']}")
-                    st.write(f"**Faculty:** {course['faculty_names'] or 'No faculty assigned'}")
-
-        # Add new course
-        st.subheader("Add New Course")
-        new_course_id = st.text_input("Course ID")
-        new_course_name = st.text_input("Course Name")
-        if st.button("Add Course"):
-            if new_course_id and new_course_name:
-                cursor.execute("""
-                    INSERT INTO courses (course_id, course_name)
-                    VALUES (%s, %s)
-                """, (new_course_id, new_course_name))
-                conn.commit()
-                st.success(f"Course {new_course_name} added successfully!")
-            else:
-                st.error("Please provide both Course ID and Course Name.")
-
-        # Assign faculty to course
-        st.subheader("Assign Faculty to Course")
-        course_id = st.selectbox("Select Course", [c['course_id'] for c in courses])
-        cursor.execute("SELECT user_id, name FROM users WHERE role = 'faculty'")
-        faculty = cursor.fetchall()
-        faculty_id = st.selectbox("Select Faculty", [f['user_id'] for f in faculty])
-        if st.button("Assign Faculty"):
             try:
-                cursor.execute("""
-                    INSERT INTO course_faculty (faculty_id, course_id)
-                    VALUES (%s, %s)
-                """, (faculty_id, course_id))
-                conn.commit()
-                st.success(f"Faculty assigned to course successfully!")
-            except mysql.connector.IntegrityError:
-                st.error("This faculty is already assigned to the course.")
+                enroll_in_course(student_id, course_id, faculty_id)
+            except Error as e:
+                flash(f"Error enrolling student: {e.msg}", "error")
+        return redirect(url_for("enroll_student"))
 
-    except Exception as e:
-        st.error(f"An error occurred: {e}")
-    finally:
-        cursor.close()
-        conn.close()
+    course_faculty = {}
+    for row in query("""
+        SELECT cf.course_id, u.user_id, u.name
+        FROM course_faculty cf
+        JOIN users u ON cf.faculty_id = u.user_id
+        ORDER BY u.name
+    """):
+        course_faculty.setdefault(row["course_id"], []).append({"id": row["user_id"], "name": row["name"]})
+    return render_template("admin/enroll.html", students=get_all_students(),
+                           courses=get_all_courses(), course_faculty=course_faculty)
 
-# Student Dashboard
-def show_student_dashboard():
-    st.header("Student Dashboard")
-    
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(["Courses", "Timetable", "Assignments", "Course Materials", "Chat", "Notifications"])
-    
-    with tab1:
-        show_enrolled_courses()
-    
-    with tab2:
-        show_timetable()
-    
-    with tab3:
-        show_assignments()
-    
-    with tab4:
-        show_course_materials()
-    
-    with tab5:
-        show_chat()
-    with tab6:
-        show_notifications()
 
-def show_enrolled_courses():
-    st.subheader("Enrolled Courses")
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-    cursor.execute("""
-        SELECT c.course_name, u.name as faculty_name
+@app.route("/admin/courses", methods=["GET", "POST"])
+@login_required("admin")
+def courses_and_faculty():
+    if request.method == "POST":
+        course_id = request.form.get("course_id", "").strip()
+        try:
+            if request.form.get("action") == "add":
+                course_name = request.form.get("course_name", "").strip()
+                if course_id and course_name:
+                    execute(("INSERT INTO courses (course_id, course_name) VALUES (%s, %s)",
+                             (course_id, course_name)))
+                    flash(f"Course {course_name} added.", "success")
+                else:
+                    flash("Please provide both Course ID and Course Name.", "error")
+            else:
+                faculty_id = request.form.get("faculty_id", "")
+                if not query_one("SELECT 1 FROM users WHERE user_id = %s AND role = 'faculty'", (faculty_id,)):
+                    flash("Please select a faculty member.", "error")
+                else:
+                    execute(
+                        ("INSERT INTO course_faculty (faculty_id, course_id) VALUES (%s, %s)",
+                         (faculty_id, course_id)),
+                        ("UPDATE courses SET faculty_id = COALESCE(faculty_id, %s) WHERE course_id = %s",
+                         (faculty_id, course_id)),
+                    )
+                    flash("Faculty assigned to course.", "success")
+        except IntegrityError:
+            flash("That course ID already exists, or the faculty is already assigned to it.", "error")
+        except Error as e:
+            flash(f"An error occurred: {e.msg}", "error")
+        return redirect(url_for("courses_and_faculty"))
+
+    courses = query("""
+        SELECT c.course_id, c.course_name, GROUP_CONCAT(u.name ORDER BY u.name SEPARATOR ', ') AS faculty_names
+        FROM courses c
+        LEFT JOIN course_faculty cf ON c.course_id = cf.course_id
+        LEFT JOIN users u ON cf.faculty_id = u.user_id
+        GROUP BY c.course_id, c.course_name
+        ORDER BY c.course_name
+    """)
+    return render_template("admin/courses.html", courses=courses, faculty=get_all_faculty())
+
+
+# ---------------------------------------------------------------------------
+# Student
+# ---------------------------------------------------------------------------
+@app.route("/student/courses")
+@login_required("student")
+def enrolled_courses():
+    courses = query("""
+        SELECT c.course_id, c.course_name, u.name AS faculty_name
         FROM student_courses sc
         JOIN courses c ON sc.course_id = c.course_id
-        JOIN users u ON c.faculty_id = u.user_id
+        LEFT JOIN users u ON sc.faculty_id = u.user_id
         WHERE sc.srn = %s
-    """, (st.session_state.user['user_id'],))
-    courses = cursor.fetchall()
-    cursor.close()
-    conn.close()
+        ORDER BY c.course_name
+    """, (g.user["user_id"],))
+    return render_template("student/courses.html", courses=courses)
 
-    st.table(courses)
 
-def show_timetable():
-    st.subheader("Timetable")
-    st.write("Embed Google Calendar here")
-    st.components.v1.iframe("https://calendar.google.com/calendar/embed?src=your_calendar_id", height=600)
+@app.route("/student/timetable")
+@login_required("student")
+def timetable():
+    return render_template("student/timetable.html",
+                           calendar_url=os.environ.get("TIMETABLE_CALENDAR_URL"))
 
-    
 
-def show_assignments():
-    st.subheader("Assignments")
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-    cursor.execute("""
+@app.route("/student/assignments")
+@login_required("student")
+def assignments():
+    rows = query("""
         SELECT a.assignment_id, a.title, a.description, a.deadline, c.course_name, a.file_path,
-               COALESCE(s.submission_id, 0) as submitted, s.grade, s.feedback
+               s.submission_id, s.submission_date, s.grade, s.feedback
         FROM assignments a
         JOIN courses c ON a.course_id = c.course_id
         JOIN student_courses sc ON c.course_id = sc.course_id
         LEFT JOIN assignment_submissions s ON a.assignment_id = s.assignment_id AND s.student_id = sc.srn
         WHERE sc.srn = %s
         ORDER BY a.deadline
-    """, (st.session_state.user['user_id'],))
-    assignments = cursor.fetchall()
-    cursor.close()
-    conn.close()
-
-    for assignment in assignments:
-        with st.expander(f"{assignment['title']} - {assignment['course_name']}"):
-            st.write(f"**Description:** {assignment['description']}")
-            st.write(f"**Deadline:** {assignment['deadline']}")
-            
-            # Add download button for assignment file
-            if assignment['file_path']:
-                file_name = os.path.basename(assignment['file_path'])
-                try:
-                    with open(assignment['file_path'], "rb") as file:
-                        st.download_button(
-                            label="Download Assignment",
-                            data=file,
-                            file_name=file_name,
-                            mime="application/octet-stream",
-                            key=f"download_assignment_{assignment['assignment_id']}"
-                        )
-                except FileNotFoundError:
-                    st.error(f"Assignment file not found: {assignment['file_path']}")
-            else:
-                st.info("No file attached to this assignment.")
-            
-            if assignment['submitted']:
-                st.write("**Status:** Submitted")
-                if assignment['grade'] is not None:
-                    st.write(f"**Grade:** {assignment['grade']}")
-                    st.write(f"**Feedback:** {assignment['feedback']}")
-                else:
-                    st.write("**Status:** Grading in progress")
-            else:
-                st.write("**Status:** Not submitted")
-                
-                uploaded_file = st.file_uploader(f"Upload your assignment for {assignment['title']}", key=f"assignment_{assignment['assignment_id']}")
-                if uploaded_file is not None:
-                    if st.button(f"Submit {assignment['title']}", key=f"submit_{assignment['assignment_id']}"):
-                        submit_assignment(assignment['assignment_id'], uploaded_file)
+    """, (g.user["user_id"],))
+    return render_template("student/assignments.html", assignments=rows, now=datetime.now())
 
 
-def submit_assignment(assignment_id, file):
-    file_path = f"submissions/{st.session_state.user['user_id']}_{assignment_id}_{file.name}"
-    os.makedirs(os.path.dirname(file_path), exist_ok=True)
-    with open(file_path, "wb") as f:
-        f.write(file.getbuffer())
+def get_student_assignment(assignment_id):
+    """An assignment, only if the logged-in student is enrolled in its course."""
+    row = query_one("""
+        SELECT a.assignment_id, a.file_path
+        FROM assignments a
+        JOIN student_courses sc ON a.course_id = sc.course_id
+        WHERE a.assignment_id = %s AND sc.srn = %s
+    """, (assignment_id, g.user["user_id"]))
+    return row or abort(404)
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
+
+@app.post("/student/assignments/<int:assignment_id>/submit")
+@login_required("student")
+def submit_assignment(assignment_id):
+    get_student_assignment(assignment_id)
+    file = request.files.get("file")
+    if not file or not file.filename:
+        flash("Choose a file to submit.", "error")
+        return redirect(url_for("assignments"))
+
+    file_path = save_upload(file, "submissions", f"{secure_filename(g.user['user_id'])}_{assignment_id}")
     try:
-        cursor.execute("""
+        execute(("""
             INSERT INTO assignment_submissions (assignment_id, student_id, file_path)
             VALUES (%s, %s, %s)
-        """, (assignment_id, st.session_state.user['user_id'], file_path))
-        conn.commit()
-        st.success("Assignment submitted successfully!")
+        """, (assignment_id, g.user["user_id"], file_path)))
+        flash("Assignment submitted.", "success")
+    except IntegrityError:
+        remove_upload(file_path)
+        flash("You have already submitted this assignment.", "warning")
     except Error as e:
-        st.error(f"Error submitting assignment: {e}")
-    finally:
-        cursor.close()
-        conn.close()
-        
-def show_course_materials():
-    st.subheader("Course Materials")
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-    cursor.execute("""
-        SELECT cm.title, cm.file_path, c.course_name, cm.upload_date
+        remove_upload(file_path)
+        flash(f"Error submitting assignment: {e.msg}", "error")
+    return redirect(url_for("assignments"))
+
+
+@app.route("/student/materials")
+@login_required("student")
+def course_materials():
+    materials = query("""
+        SELECT cm.material_id, cm.title, c.course_name, cm.upload_date
         FROM course_materials cm
         JOIN courses c ON cm.course_id = c.course_id
         JOIN student_courses sc ON c.course_id = sc.course_id
         WHERE sc.srn = %s
-    """, (st.session_state.user['user_id'],))
-    materials = cursor.fetchall()
-    cursor.close()
-    conn.close()
-
-    for idx, material in enumerate(materials):
-        st.write(f"**{material['title']}** - {material['course_name']}")
-        st.write(f"Uploaded on: {material['upload_date']}")
-        st.download_button(
-            label="Download",
-            data=open(material['file_path'], 'rb').read(),
-            file_name=material['file_path'].split('/')[-1],
-            mime="application/octet-stream",
-            key=f"download_material_{idx}"
-        )
-
-def show_chat():
-    st.subheader("Chat Forum")
-    st.write("Chat functionality to be implemented")
-def view_and_grade_assignments():
-    st.subheader("View and Grade Assignments")
-
-    conn = get_db_connection()
-    if not conn:
-        st.error("Failed to connect to the database.")
-        return
-
-    try:
-        cursor = conn.cursor(dictionary=True)
-        
-        # Fetch courses taught by the faculty
-        cursor.execute("""
-            SELECT c.course_id, c.course_name
-            FROM courses c
-            JOIN course_faculty cf ON c.course_id = cf.course_id
-            WHERE cf.faculty_id = %s
-        """, (st.session_state.user['user_id'],))
-        courses = cursor.fetchall()
-
-        if not courses:
-            st.warning("You are not assigned to any courses.")
-            return
-
-        selected_course = st.selectbox(
-            "Select Course",
-            options=courses,
-            format_func=lambda x: x['course_name'],
-            key="view_grade_assignments_course_select"
-        )
-
-        if selected_course:
-            # Fetch assignments for the selected course
-            cursor.execute("""
-                SELECT a.assignment_id, a.title, a.deadline
-                FROM assignments a
-                WHERE a.course_id = %s
-            """, (selected_course['course_id'],))
-            assignments = cursor.fetchall()
-
-            if not assignments:
-                st.info("No assignments found for this course.")
-                return
-
-            selected_assignment = st.selectbox(
-                "Select Assignment",
-                options=assignments,
-                format_func=lambda x: f"{x['title']} (Due: {x['deadline']})",
-                key="view_grade_assignments_assignment_select"
-            )
-
-            if selected_assignment:
-                # Fetch submissions for the selected assignment
-                cursor.execute("""
-                    SELECT ass.submission_id, ass.student_id, u.name as student_name, 
-                           ass.submission_date, ass.file_path, ass.grade, ass.feedback
-                    FROM assignment_submissions ass
-                    JOIN users u ON ass.student_id = u.user_id
-                    WHERE ass.assignment_id = %s
-                    ORDER BY ass.submission_date DESC
-                """, (selected_assignment['assignment_id'],))
-                submissions = cursor.fetchall()
-
-                if not submissions:
-                    st.info("No submissions found for this assignment.")
-                    return
-
-                for index, submission in enumerate(submissions):
-                    with st.expander(f"{submission['student_name']} - Submitted on {submission['submission_date']}"):
-                        st.write(f"**Student ID:** {submission['student_id']}")
-                        st.write(f"**Submission Date:** {submission['submission_date']}")
-                        
-                        if submission['file_path']:
-                            file_name = os.path.basename(submission['file_path'])
-                            try:
-                                with open(submission['file_path'], "rb") as file:
-                                    st.download_button(
-                                        label="Download Submission",
-                                        data=file,
-                                        file_name=file_name,
-                                        mime="application/octet-stream",
-                                        key=f"download_submission_{submission['submission_id']}"
-                                    )
-                            except FileNotFoundError:
-                                st.error(f"File not found: {submission['file_path']}")
-                        else:
-                            st.warning("No file submitted for this assignment.")
-                        
-                        grade = st.number_input(
-                            "Grade",
-                            min_value=0,
-                            max_value=10,
-                            value=int(submission['grade']) if submission['grade'] else 0,
-                            key=f"grade_input_{submission['submission_id']}"
-                        )
-                        feedback = st.text_area(
-                            "Feedback",
-                            value=submission['feedback'] or "",
-                            key=f"feedback_input_{submission['submission_id']}"
-                        )
-                        
-                        if st.button(
-                            "Update Grade and Feedback",
-                            key=f"update_button_{submission['submission_id']}"
-                        ):
-                            update_grade_and_feedback(submission['submission_id'], grade, feedback)
-                            st.success("Grade and feedback updated successfully!")
-
-    except Error as e:
-        st.error(f"An error occurred: {e}")
-    finally:
-        if cursor:
-            cursor.close()
-        if conn:
-            conn.close()
-
-def update_grade_and_feedback(submission_id: int, grade: float, feedback: str):
-    conn = get_db_connection()
-    if not conn:
-        return
-
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            UPDATE assignment_submissions
-            SET grade = %s, feedback = %s
-            WHERE submission_id = %s
-        """, (grade, feedback, submission_id))
-        conn.commit()
-    except Error as e:
-        st.error(f"Error updating grade and feedback: {e}")
-        conn.rollback()
-    finally:
-        cursor.close()
-        conn.close()
-
-def show_faculty_dashboard():
-    st.header("Faculty Dashboard")
-    
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-        "Upload Material",
-        "Upload Assignment",
-        "View Students",
-        "Grade Assignments",
-        "View All Submissions",
-        "Chat"
-    ])
-    
-    with tab1:
-        upload_course_material()
-    
-    with tab2:
-        upload_assignment()
-    
-    with tab3:
-        view_enrolled_students()
-    
-    with tab4:
-        view_and_grade_assignments()
-    
-    with tab5:
-        view_all_submissions()
-    
-    with tab6:
-        show_chat()
+        ORDER BY cm.upload_date DESC
+    """, (g.user["user_id"],))
+    return render_template("student/materials.html", materials=materials)
 
 
-def view_all_submissions():
-    st.subheader("View All Submissions")
+@app.route("/student/notifications")
+@login_required("student")
+def notifications():
+    rows = query("""
+        SELECT notification_id, message, created_at, is_read
+        FROM notifications
+        WHERE user_id = %s
+        ORDER BY created_at DESC, notification_id DESC
+    """, (g.user["user_id"],))
+    return render_template("student/notifications.html", notifications=rows)
 
-    conn = get_db_connection()
-    if not conn:
-        st.error("Failed to connect to the database.")
-        return
 
-    try:
-        cursor = conn.cursor(dictionary=True)
-        
-        # Fetch courses taught by the faculty
-        cursor.execute("""
-            SELECT c.course_id, c.course_name
-            FROM courses c
-            JOIN course_faculty cf ON c.course_id = cf.course_id
-            WHERE cf.faculty_id = %s
-        """, (st.session_state.user['user_id'],))
-        courses = cursor.fetchall()
+@app.post("/student/notifications/<int:notification_id>/read")
+@login_required("student")
+def mark_notification_as_read(notification_id):
+    execute(("UPDATE notifications SET is_read = TRUE WHERE notification_id = %s AND user_id = %s",
+             (notification_id, g.user["user_id"])))
+    return redirect(url_for("notifications"))
 
-        if not courses:
-            st.warning("You are not assigned to any courses.")
-            return
 
-        selected_course = st.selectbox(
-            "Select Course",
-            options=courses,
-            format_func=lambda x: x['course_name'],
-            key="view_all_submissions_course_select"
-        )
-
-        if selected_course:
-            # Fetch all assignments for the selected course
-            cursor.execute("""
-                SELECT a.assignment_id, a.title, a.deadline
-                FROM assignments a
-                WHERE a.course_id = %s
-                ORDER BY a.deadline DESC
-            """, (selected_course['course_id'],))
-            assignments = cursor.fetchall()
-
-            if not assignments:
-                st.info("No assignments found for this course.")
-                return
-
-            # Fetch all submissions for all assignments in the course
-            cursor.execute("""
-                SELECT 
-                    a.title AS assignment_title,
-                    a.deadline,
-                    u.name AS student_name,
-                    ass.submission_date,
-                    ass.grade,
-                    ass.feedback
-                FROM assignments a
-                LEFT JOIN assignment_submissions ass ON a.assignment_id = ass.assignment_id
-                LEFT JOIN users u ON ass.student_id = u.user_id
-                WHERE a.course_id = %s
-                ORDER BY a.deadline DESC, u.name ASC
-            """, (selected_course['course_id'],))
-            submissions = cursor.fetchall()
-
-            if not submissions:
-                st.info("No submissions found for this course.")
-                return
-
-            # Convert to DataFrame for easier manipulation
-            df = pd.DataFrame(submissions)
-            
-            # Display summary statistics
-            st.subheader("Summary Statistics")
-            total_assignments = len(assignments)
-            total_submissions = df['student_name'].notna().sum()
-            average_grade = df['grade'].mean()
-            
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Total Assignments", total_assignments)
-            col2.metric("Total Submissions", total_submissions)
-            col3.metric("Average Grade", f"{average_grade:.2f}")
-
-            # Display submissions in an interactive table
-            st.subheader("All Submissions")
-            st.dataframe(df)
-
-            # Allow downloading the data as CSV
-            csv = df.to_csv(index=False)
-            st.download_button(
-                label="Download data as CSV",
-                data=csv,
-                file_name=f"{selected_course['course_name']}_submissions.csv",
-                mime="text/csv",
-            )
-
-    except Error as e:
-        st.error(f"An error occurred: {e}")
-    finally:
-        if cursor:
-            cursor.close()
-        if conn:
-            conn.close()
-
+# ---------------------------------------------------------------------------
+# Faculty
+# ---------------------------------------------------------------------------
+@app.route("/faculty/materials", methods=["GET", "POST"])
+@login_required("faculty")
 def upload_course_material():
-    st.subheader("Upload Course Material")
-    
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-    cursor.execute("SELECT course_id, course_name FROM courses WHERE faculty_id = %s", (st.session_state.user['user_id'],))
-    courses = cursor.fetchall()
-    cursor.close()
-    conn.close()
+    courses = get_faculty_courses(g.user["user_id"])
+    if request.method == "POST":
+        course = next((c for c in courses if c["course_id"] == request.form.get("course_id")), None)
+        title = request.form.get("title", "").strip()
+        file = request.files.get("file")
+        if not (course and title and file and file.filename):
+            flash("Select a course, enter a title and choose a file.", "error")
+        elif not has_allowed_type(file.filename, MATERIAL_TYPES):
+            flash("Course materials must be PDF, DOCX or PPTX files.", "error")
+        else:
+            file_path = save_upload(file, "course_materials", secure_filename(course["course_id"]))
+            try:
+                execute(("""
+                    INSERT INTO course_materials (course_id, title, file_path, upload_date)
+                    VALUES (%s, %s, %s, %s)
+                """, (course["course_id"], title, file_path, datetime.now())))
+                flash("Material uploaded.", "success")
+            except Error as e:
+                remove_upload(file_path)
+                flash(f"Error uploading material: {e.msg}", "error")
+        return redirect(url_for("upload_course_material"))
 
-    course = st.selectbox("Select Course", options=courses, format_func=lambda x: x['course_name'], key="upload_material_course")
-    title = st.text_input("Material Title", key="upload_material_title")
-    file = st.file_uploader("Choose a file", type=["pdf", "docx", "pptx"], key="upload_material_file")
-
-    if file and title and st.button("Upload", key="upload_material_button"):
-        file_path = f"course_materials/{course['course_id']}_{file.name}"
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        with open(file_path, "wb") as f:
-            f.write(file.getbuffer())
-
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO course_materials (course_id, title, file_path, upload_date)
-            VALUES (%s, %s, %s, %s)
-        """, (course['course_id'], title, file_path, datetime.now()))
-        conn.commit()
-
-        cursor.close()
-        conn.close()
-
-        st.success("Material uploaded successfully!")
-
-def upload_assignment():
-    st.subheader("Upload Assignment")
-    
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-    cursor.execute("""
-        SELECT c.course_id, c.course_name
-        FROM courses c
+    materials = query("""
+        SELECT cm.material_id, cm.title, c.course_name, cm.upload_date
+        FROM course_materials cm
+        JOIN courses c ON cm.course_id = c.course_id
         JOIN course_faculty cf ON c.course_id = cf.course_id
         WHERE cf.faculty_id = %s
-    """, (st.session_state.user['user_id'],))
-    courses = cursor.fetchall()
-    cursor.close()
-    conn.close()
+        ORDER BY cm.upload_date DESC
+    """, (g.user["user_id"],))
+    return render_template("faculty/materials.html", courses=courses, materials=materials)
 
-    course = st.selectbox("Select Course", options=courses, format_func=lambda x: x['course_name'], key="upload_assignment_course")
-    title = st.text_input("Assignment Title")
-    description = st.text_area("Assignment Description")
-    deadline = st.date_input("Deadline")
-    file = st.file_uploader("Choose a file (optional)", type=["pdf", "docx"])
 
-    if title and description and deadline and st.button("Upload", key="upload_assignment_button"):
-        file_path = None
-        if file:
-            file_path = f"assignments/{course['course_id']}_{file.name}"
-            os.makedirs(os.path.dirname(file_path), exist_ok=True)
-            with open(file_path, "wb") as f:
-                f.write(file.getbuffer())
-
-        conn = get_db_connection()
-        cursor = conn.cursor()
+@app.route("/faculty/assignments", methods=["GET", "POST"])
+@login_required("faculty")
+def upload_assignment():
+    courses = get_faculty_courses(g.user["user_id"])
+    if request.method == "POST":
+        course = next((c for c in courses if c["course_id"] == request.form.get("course_id")), None)
+        title = request.form.get("title", "").strip()
+        description = request.form.get("description", "").strip()
+        file = request.files.get("file")
         try:
-            cursor.execute("""
-                INSERT INTO assignments (course_id, title, description, deadline, file_path)
-                VALUES (%s, %s, %s, %s, %s)
-            """, (course['course_id'], title, description, deadline, file_path))
-            
-            # Create notifications for students
-                        # Create notifications for students
-            cursor.execute("""
-                INSERT INTO notifications (user_id, message)
-                SELECT sc.srn, %s
-                FROM student_courses sc
-                WHERE sc.course_id = %s
-            """, (f"New assignment '{title}' has been uploaded for {course['course_name']}. Deadline: {deadline}", course['course_id']))
-            
-            conn.commit()
-            st.success("Assignment uploaded successfully and notifications sent to students!")
-        except Error as e:
-            st.error(f"Error uploading assignment: {e}")
-            conn.rollback()
-        finally:
-            cursor.close()
-            conn.close()
+            deadline = datetime.fromisoformat(request.form.get("deadline", ""))
+        except ValueError:
+            deadline = None
 
-def show_notifications():
-    st.subheader("Notifications")
-    
-    conn = get_db_connection()
-    if not conn:
-        st.error("Failed to connect to the database.")
-        return
-
-    try:
-        cursor = conn.cursor(dictionary=True)
-        cursor.execute("""
-            SELECT message, created_at, is_read
-            FROM notifications
-            WHERE user_id = %s
-            ORDER BY created_at DESC
-        """, (st.session_state.user['user_id'],))
-        notifications = cursor.fetchall()
-
-        if not notifications:
-            st.info("No notifications.")
+        if not (course and title and description and deadline):
+            flash("Select a course and enter a title, description and deadline.", "error")
+        elif file and file.filename and not has_allowed_type(file.filename, ASSIGNMENT_TYPES):
+            flash("Assignment files must be PDF or DOCX.", "error")
         else:
-            for notification in notifications:
-                with st.expander(f"Notification from {notification['created_at']}"):
-                    st.write(notification['message'])
-                    if not notification['is_read']:
-                        if st.button("Mark as Read", key=f"mark_read_{notification['created_at']}"):
-                            mark_notification_as_read(notification['created_at'])
-                            st.rerun()
+            file_path = None
+            if file and file.filename:
+                file_path = save_upload(file, "assignments", secure_filename(course["course_id"]))
+            message = (f"New assignment '{title}' has been uploaded for {course['course_name']}. "
+                       f"Deadline: {format_datetime(deadline)}")
+            try:
+                # Assignments belong to the course, so everyone enrolled in it is notified.
+                execute(
+                    ("""
+                        INSERT INTO assignments (course_id, title, description, deadline, file_path)
+                        VALUES (%s, %s, %s, %s, %s)
+                    """, (course["course_id"], title, description, deadline, file_path)),
+                    ("""
+                        INSERT INTO notifications (user_id, message)
+                        SELECT sc.srn, %s FROM student_courses sc WHERE sc.course_id = %s
+                    """, (message, course["course_id"])),
+                )
+                flash("Assignment uploaded and students notified.", "success")
+            except Error as e:
+                remove_upload(file_path)
+                flash(f"Error uploading assignment: {e.msg}", "error")
+        return redirect(url_for("upload_assignment"))
 
-    except Error as e:
-        st.error(f"An error occurred: {e}")
-    finally:
-        if cursor:
-            cursor.close()
-        if conn:
-            conn.close()
+    return render_template("faculty/assignments.html", courses=courses)
 
-def mark_notification_as_read(created_at):
-    conn = get_db_connection()
-    if not conn:
-        return
 
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            UPDATE notifications
-            SET is_read = TRUE
-            WHERE user_id = %s AND created_at = %s
-        """, (st.session_state.user['user_id'], created_at))
-        conn.commit()
-    except Error as e:
-        st.error(f"Error marking notification as read: {e}")
-    finally:
-        cursor.close()
-        conn.close()
+def get_course_students(course_id, faculty_id):
+    return query("""
+        SELECT u.name, s.srn, s.semester, s.branch, s.section
+        FROM student_courses sc
+        JOIN students s ON sc.srn = s.srn
+        JOIN users u ON s.srn = u.user_id
+        WHERE sc.course_id = %s AND sc.faculty_id = %s
+        ORDER BY u.name
+    """, (course_id, faculty_id))
 
-# Update the view_enrolled_students function in the faculty dashboard
+
+def get_course_assignments(course_id):
+    return query("""
+        SELECT assignment_id, title, deadline
+        FROM assignments
+        WHERE course_id = %s
+        ORDER BY deadline DESC
+    """, (course_id,))
+
+
+@app.route("/faculty/students")
+@login_required("faculty")
 def view_enrolled_students():
-    st.subheader("Enrolled Students and Assignments")
-    
-    conn = get_db_connection()
-    cursor = conn.cursor(dictionary=True)
-    
-    # Fetch courses taught by the faculty
-    cursor.execute("""
-        SELECT course_id, course_name
-        FROM courses
-        WHERE faculty_id = %s
-    """, (st.session_state.user['user_id'],))
-    courses = cursor.fetchall()
-    
-    selected_course = st.selectbox("Select Course", options=courses, format_func=lambda x: x['course_name'])
-    
-    if selected_course:
-        # Fetch students enrolled in the selected course
-        cursor.execute("""
-            SELECT u.name, s.srn, s.semester, s.branch, s.section
-            FROM student_courses sc
-            JOIN students s ON sc.srn = s.srn
-            JOIN users u ON s.srn = u.user_id
-            WHERE sc.course_id = %s
-        """, (selected_course['course_id'],))
-        students = cursor.fetchall()
-        
-        # Fetch assignments for the selected course
-        cursor.execute("""
-            SELECT assignment_id, title
-            FROM assignments
-            WHERE course_id = %s
-        """, (selected_course['course_id'],))
-        assignments = cursor.fetchall()
-        
-        if students:
-            st.write("### Enrolled Students")
-            for student in students:
-                with st.expander(f"{student['name']} ({student['srn']})"):
-                    st.write(f"Semester: {student['semester']}")
-                    st.write(f"Branch: {student['branch']}")
-                    st.write(f"Section: {student['section']}")
-                    
-                    if assignments:
-                        st.write("### Assignments")
-                        for assignment in assignments:
-                            cursor.execute("""
-                                SELECT submission_id, submission_date, file_path, grade, feedback
-                                FROM assignment_submissions
-                                WHERE assignment_id = %s AND student_id = %s
-                            """, (assignment['assignment_id'], student['srn']))
-                            submission = cursor.fetchone()
-                            
-                            st.write(f"**{assignment['title']}**")
-                            if submission:
-                                st.write(f"Submitted on: {submission['submission_date']}")
-                                st.write(f"File: {submission['file_path']}")
-                                
-                                grade = st.number_input(
-                                        f"Grade for {assignment['title']}",
-                                        min_value=0,
-                                        max_value=10,
-                                        value=int(submission['grade']) if submission['grade'] else 0,  # Ensure the value is an int
-                                        key=f"grade_{submission['submission_id']}"
-                                    )
-                                feedback = st.text_area(f"Feedback for {assignment['title']}", 
-                                                        value=submission['feedback'] if submission['feedback'] else "",
-                                                        key=f"feedback_{submission['submission_id']}")
-                                
-                                if st.button(f"Update Grade and Feedback for {assignment['title']}", 
-                                             key=f"update_{submission['submission_id']}"):
-                                    update_grade_and_feedback(submission['submission_id'], grade, feedback)
-                            else:
-                                st.write("Not submitted yet")
-        else:
-            st.write("No students enrolled in this course.")
-    
-    cursor.close()
-    conn.close()
+    courses = get_faculty_courses(g.user["user_id"])
+    course = selected(courses, "course_id", "course_id")
+    students = get_course_students(course["course_id"], g.user["user_id"]) if course else []
+    return render_template("faculty/students.html", courses=courses, course=course, students=students)
 
-def update_grade_and_feedback(submission_id, grade, feedback):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            UPDATE assignment_submissions
-            SET grade = %s, feedback = %s
-            WHERE submission_id = %s
-        """, (grade, feedback, submission_id))
-        conn.commit()
-        st.success("Grade and feedback updated successfully!")
-    except Error as e:
-        st.error(f"Error updating grade and feedback: {e}")
-    finally:
-        cursor.close()
-        conn.close()
-# Main app
-def main():
-    st.set_page_config(page_title="Student Management System", layout="wide")
 
-    if 'user' not in st.session_state:
-        st.session_state.user = None
+@app.route("/faculty/grade")
+@login_required("faculty")
+def grade_assignments():
+    courses = get_faculty_courses(g.user["user_id"])
+    course = selected(courses, "course_id", "course_id")
+    assignment_list = get_course_assignments(course["course_id"]) if course else []
+    assignment = selected(assignment_list, "assignment_id", "assignment_id")
+    submissions = []
+    if assignment:
+        submissions = query("""
+            SELECT ass.submission_id, ass.student_id, u.name AS student_name,
+                   ass.submission_date, ass.file_path, ass.grade, ass.feedback
+            FROM assignment_submissions ass
+            JOIN users u ON ass.student_id = u.user_id
+            JOIN student_courses sc ON ass.student_id = sc.srn AND sc.course_id = %s
+            WHERE ass.assignment_id = %s AND sc.faculty_id = %s
+            ORDER BY ass.submission_date DESC
+        """, (course["course_id"], assignment["assignment_id"], g.user["user_id"]))
+    return render_template("faculty/grade.html", courses=courses, course=course,
+                           assignments=assignment_list, assignment=assignment,
+                           submissions=submissions, max_grade=MAX_GRADE)
 
-    if st.session_state.user is None:
-        show_login_page()
+
+def get_faculty_submission(submission_id):
+    """A submission, only if it comes from one of the logged-in faculty's students."""
+    row = query_one("""
+        SELECT ass.submission_id, ass.file_path, a.course_id, a.assignment_id
+        FROM assignment_submissions ass
+        JOIN assignments a ON ass.assignment_id = a.assignment_id
+        JOIN student_courses sc ON sc.srn = ass.student_id AND sc.course_id = a.course_id
+        WHERE ass.submission_id = %s AND sc.faculty_id = %s
+    """, (submission_id, g.user["user_id"]))
+    return row or abort(404)
+
+
+@app.post("/faculty/grade/<int:submission_id>")
+@login_required("faculty")
+def update_grade_and_feedback(submission_id):
+    submission = get_faculty_submission(submission_id)
+    grade = request.form.get("grade", type=float)
+    feedback = request.form.get("feedback", "").strip()
+    if grade is None or not 0 <= grade <= MAX_GRADE:
+        flash(f"Grade must be a number from 0 to {MAX_GRADE}.", "error")
     else:
-        show_dashboard()
+        execute(("UPDATE assignment_submissions SET grade = %s, feedback = %s WHERE submission_id = %s",
+                 (grade, feedback, submission_id)))
+        flash("Grade and feedback saved.", "success")
+    return redirect(url_for("grade_assignments", course_id=submission["course_id"],
+                            assignment_id=submission["assignment_id"]))
 
-def show_login_page():
-    st.title("Student Management System")
-    role = st.selectbox("Select your role:", ["Admin", "Student", "Faculty"])
-    user_id = st.text_input("User ID")
-    password = st.text_input("Password", type="password")
 
-    if st.button("Login"):
-        user = authenticate_user(user_id, password)
-        if user and user['role'].lower() == role.lower():
-            st.session_state.user = user
-            st.success("Login successful!")
-            st.rerun()
-        else:
-            st.error("Invalid credentials or role mismatch.")
+def get_course_submissions(course_id, faculty_id):
+    """Every (assignment, student) pair for this faculty's students, submitted or not."""
+    return query("""
+        SELECT a.title AS assignment_title, a.deadline, u.name AS student_name, sc.srn,
+               ass.submission_date, ass.grade, ass.feedback
+        FROM assignments a
+        JOIN student_courses sc ON sc.course_id = a.course_id
+        JOIN users u ON sc.srn = u.user_id
+        LEFT JOIN assignment_submissions ass
+               ON ass.assignment_id = a.assignment_id AND ass.student_id = sc.srn
+        WHERE a.course_id = %s AND sc.faculty_id = %s
+        ORDER BY a.deadline DESC, u.name
+    """, (course_id, faculty_id))
 
-def show_dashboard():
-    user = st.session_state.user
-    st.title(f"Welcome, {user['name']}!")
 
-    if user['role'] == 'admin':
-        show_admin_dashboard()
-    elif user['role'] == 'student':
-        show_student_dashboard()
-    elif user['role'] == 'faculty':
-        show_faculty_dashboard()
+@app.route("/faculty/submissions")
+@login_required("faculty")
+def view_all_submissions():
+    courses = get_faculty_courses(g.user["user_id"])
+    course = selected(courses, "course_id", "course_id")
+    rows = get_course_submissions(course["course_id"], g.user["user_id"]) if course else []
+    grades = [float(r["grade"]) for r in rows if r["grade"] is not None]
+    stats = {
+        "assignments": len(get_course_assignments(course["course_id"])) if course else 0,
+        "submissions": sum(1 for r in rows if r["submission_date"]),
+        "average": f"{sum(grades) / len(grades):.2f}" if grades else "–",
+    }
+    return render_template("faculty/submissions.html", courses=courses, course=course,
+                           rows=rows, stats=stats)
 
-    if st.button("Logout"):
-        st.session_state.user = None
-        st.rerun()
+
+def csv_safe(value):
+    """Stop spreadsheet programs from running user-entered text as a formula."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
+@app.route("/faculty/submissions.csv")
+@login_required("faculty")
+def download_submissions_csv():
+    course = selected(get_faculty_courses(g.user["user_id"]), "course_id", "course_id") or abort(404)
+    columns = ["assignment_title", "deadline", "student_name", "srn", "submission_date", "grade", "feedback"]
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(columns)
+    for row in get_course_submissions(course["course_id"], g.user["user_id"]):
+        writer.writerow([csv_safe(row[c]) for c in columns])
+    filename = secure_filename(f"{course['course_name']}_submissions.csv")
+    return Response(output.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+# ---------------------------------------------------------------------------
+# Chat (between students and the faculty they are enrolled with)
+# ---------------------------------------------------------------------------
+def get_chat_contacts():
+    if g.user["role"] == "student":
+        sql = """SELECT DISTINCT u.user_id, u.name FROM student_courses sc
+                 JOIN users u ON sc.faculty_id = u.user_id
+                 WHERE sc.srn = %s ORDER BY u.name"""
+    else:
+        sql = """SELECT DISTINCT u.user_id, u.name FROM student_courses sc
+                 JOIN users u ON sc.srn = u.user_id
+                 WHERE sc.faculty_id = %s ORDER BY u.name"""
+    return query(sql, (g.user["user_id"],))
+
+
+@app.route("/chat", methods=["GET", "POST"])
+@login_required("student", "faculty")
+def chat():
+    me = g.user["user_id"]
+    contacts = get_chat_contacts()
+    contact = selected(contacts, "user_id", "with")
+    if request.method == "POST":
+        message = request.form.get("message", "").strip()
+        if not contact or contact["user_id"] != request.form.get("with"):
+            abort(403)
+        if message:
+            execute(("INSERT INTO chat_messages (sender_id, receiver_id, message) VALUES (%s, %s, %s)",
+                     (me, contact["user_id"], message[:2000])))
+        return redirect(url_for("chat", **{"with": contact["user_id"]}))
+
+    messages = []
+    if contact:
+        messages = query("""
+            SELECT sender_id, message, sent_at FROM chat_messages
+            WHERE (sender_id = %s AND receiver_id = %s) OR (sender_id = %s AND receiver_id = %s)
+            ORDER BY message_id
+        """, (me, contact["user_id"], contact["user_id"], me))
+    return render_template("chat.html", contacts=contacts, contact=contact, messages=messages)
+
+
+# ---------------------------------------------------------------------------
+# Downloads
+# ---------------------------------------------------------------------------
+@app.route("/download/material/<int:material_id>")
+@login_required("student", "faculty")
+def download_material(material_id):
+    if g.user["role"] == "student":
+        access = "JOIN student_courses x ON x.course_id = cm.course_id AND x.srn = %s"
+    else:
+        access = "JOIN course_faculty x ON x.course_id = cm.course_id AND x.faculty_id = %s"
+    row = query_one(f"SELECT cm.file_path FROM course_materials cm {access} WHERE cm.material_id = %s",
+                    (g.user["user_id"], material_id)) or abort(404)
+    return send_upload(row["file_path"], "course_materials")
+
+
+@app.route("/download/assignment/<int:assignment_id>")
+@login_required("student")
+def download_assignment(assignment_id):
+    return send_upload(get_student_assignment(assignment_id)["file_path"], "assignments")
+
+
+@app.route("/download/submission/<int:submission_id>")
+@login_required("faculty")
+def download_submission(submission_id):
+    return send_upload(get_faculty_submission(submission_id)["file_path"], "submissions")
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+@app.errorhandler(400)
+@app.errorhandler(403)
+@app.errorhandler(404)
+@app.errorhandler(413)
+def handle_http_error(error):
+    return render_template("error.html", code=error.code, message=error.description), error.code
+
+
+@app.errorhandler(Error)
+def handle_database_error(error):
+    app.logger.error("Database error: %s", error)
+    # Rendered without base.html, which itself needs the database.
+    return render_template("db_error.html"), 500
+
 
 if __name__ == "__main__":
-    main()
+    app.run(port=int(os.environ.get("PORT", 5000)), debug=os.environ.get("FLASK_DEBUG") == "1")

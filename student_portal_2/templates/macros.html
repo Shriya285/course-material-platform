@@ -1,0 +1,13 @@
+{% macro csrf() %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endmacro %}
+
+{% macro empty(message) %}<div class="card empty">{{ message }}</div>{% endmacro %}
+
+{% macro course_picker(courses, course) %}
+<label>Course
+  <select name="course_id" onchange="this.form.submit()">
+    {% for c in courses %}
+    <option value="{{ c.course_id }}" {% if course and c.course_id == course.course_id %}selected{% endif %}>{{ c.course_name }} ({{ c.course_id }})</option>
+    {% endfor %}
+  </select>
+</label>
+{% endmacro %}

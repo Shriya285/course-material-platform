@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% from "macros.html" import csrf, empty %}
+{% block title %}Notifications{% endblock %}
+{% block content %}
+{% for n in notifications %}
+<article class="card row {% if not n.is_read %}unread{% endif %}">
+  <div>
+    <p>{{ n.message }}</p>
+    <p class="muted">{{ n.created_at|datetime }}</p>
+  </div>
+  {% if not n.is_read %}
+  <form method="post" action="{{ url_for('mark_notification_as_read', notification_id=n.notification_id) }}">
+    {{ csrf() }}<button class="button ghost">Mark as read</button>
+  </form>
+  {% endif %}
+</article>
+{% else %}
+{{ empty("No notifications.") }}
+{% endfor %}
+{% endblock %}

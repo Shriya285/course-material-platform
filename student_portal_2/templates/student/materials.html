@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% from "macros.html" import empty %}
+{% block title %}Course Materials{% endblock %}
+{% block content %}
+{% for m in materials %}
+<article class="card row">
+  <div>
+    <span class="eyebrow">{{ m.course_name }}</span>
+    <h2>{{ m.title }}</h2>
+    <p class="muted">Uploaded {{ m.upload_date|datetime }}</p>
+  </div>
+  <a class="button ghost" href="{{ url_for('download_material', material_id=m.material_id) }}">Download</a>
+</article>
+{% else %}
+{{ empty("No course materials yet.") }}
+{% endfor %}
+{% endblock %}

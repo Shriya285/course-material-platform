@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% from "macros.html" import empty %}
+{% block title %}Timetable{% endblock %}
+{% block content %}
+{% if calendar_url %}
+<iframe class="card calendar" src="{{ calendar_url }}" title="Timetable calendar"></iframe>
+{% else %}
+{{ empty("No timetable calendar is connected yet. Set TIMETABLE_CALENDAR_URL to a Google Calendar embed link.") }}
+{% endif %}
+{% endblock %}

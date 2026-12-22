@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% from "macros.html" import csrf, empty %}
+{% block title %}Chat{% endblock %}
+{% block content %}
+{% if contacts %}
+<div class="chat card">
+  <nav class="contacts" aria-label="Conversations">
+    {% for c in contacts %}
+    <a href="{{ url_for('chat', with=c.user_id) }}" {% if c.user_id == contact.user_id %}class="active"{% endif %}>{{ c.name }}</a>
+    {% endfor %}
+  </nav>
+  <section>
+    <div class="messages" id="messages">
+      {% for m in messages %}
+      <div class="bubble {% if m.sender_id == user.user_id %}mine{% endif %}">
+        <p class="prewrap">{{ m.message }}</p>
+        <time>{{ m.sent_at|datetime }}</time>
+      </div>
+      {% else %}
+      <p class="muted">No messages with {{ contact.name }} yet.</p>
+      {% endfor %}
+    </div>
+    <form method="post" class="composer">
+      {{ csrf() }}<input type="hidden" name="with" value="{{ contact.user_id }}">
+      <input name="message" maxlength="2000" placeholder="Message {{ contact.name }}" aria-label="Message" required autocomplete="off">
+      <button class="button">Send</button>
+    </form>
+  </section>
+</div>
+<script>const box = document.getElementById('messages'); box.scrollTop = box.scrollHeight;</script>
+{% else %}
+{{ empty("You can chat once an enrollment links you with a " ~ ("faculty member." if user.role == 'student' else "student.")) }}
+{% endif %}
+{% endblock %}

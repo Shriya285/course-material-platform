@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% from "macros.html" import empty %}
+{% block title %}Courses{% endblock %}
+{% block content %}
+<div class="cards">
+  {% for c in courses %}
+  <article class="card">
+    <span class="eyebrow">{{ c.course_id }}</span>
+    <h2>{{ c.course_name }}</h2>
+    <p class="muted">{{ c.faculty_name or 'No faculty assigned' }}</p>
+  </article>
+  {% endfor %}
+</div>
+{% if not courses %}{{ empty("You are not enrolled in any courses yet.") }}{% endif %}
+{% endblock %}

@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% from "macros.html" import csrf, empty, course_picker %}
+{% block title %}Grade Assignments{% endblock %}
+{% block content %}
+{% if courses %}
+<form class="card filters">
+  {{ course_picker(courses, course) }}
+  {% if assignments %}
+  <label>Assignment
+    <select name="assignment_id" onchange="this.form.submit()">
+      {% for a in assignments %}
+      <option value="{{ a.assignment_id }}" {% if a.assignment_id == assignment.assignment_id %}selected{% endif %}>{{ a.title }} (due {{ a.deadline|datetime }})</option>
+      {% endfor %}
+    </select>
+  </label>
+  {% endif %}
+  <noscript><button class="button">Show</button></noscript>
+</form>
+{% for s in submissions %}
+<article class="card">
+  <div class="row">
+    <div>
+      <h2>{{ s.student_name }}</h2>
+      <p class="muted">{{ s.student_id }} · Submitted {{ s.submission_date|datetime }}
+        {% if s.submission_date > assignment.deadline %}<span class="badge bad">Late</span>{% endif %}</p>
+    </div>
+    {% if s.file_path %}<a class="button ghost" href="{{ url_for('download_submission', submission_id=s.submission_id) }}">Download submission</a>{% endif %}
+  </div>
+  <form method="post" class="stack" action="{{ url_for('update_grade_and_feedback', submission_id=s.submission_id) }}">
+    {{ csrf() }}
+    <label class="short">Grade (out of {{ max_grade }}) <input type="number" name="grade" min="0" max="{{ max_grade }}" step="0.01" value="{{ s.grade|grade }}" required></label>
+    <label>Feedback <textarea name="feedback" rows="2">{{ s.feedback or '' }}</textarea></label>
+    <button class="button">Save grade</button>
+  </form>
+</article>
+{% else %}
+{{ empty("No submissions for this assignment yet." if assignment else "No assignments found for this course.") }}
+{% endfor %}
+{% else %}{{ empty("You are not assigned to any courses.") }}{% endif %}
+{% endblock %}

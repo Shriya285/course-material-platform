@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% from "macros.html" import csrf %}
+{% block title %}Register User{% endblock %}
+{% block content %}
+<form method="post" class="card stack narrow" id="register">
+  {{ csrf() }}
+  <label>Role
+    <select name="role" id="role">
+      {% for value in ['student', 'faculty', 'admin'] %}
+      <option value="{{ value }}" {% if form.role == value %}selected{% endif %}>{{ value|title }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <div class="grid">
+    <label>Name <input name="name" value="{{ form.name }}" maxlength="100" required></label>
+    <label>Email <input type="email" name="email" value="{{ form.email }}" maxlength="100" required></label>
+    <label>User ID <input name="user_id" value="{{ form.user_id }}" maxlength="50" required></label>
+    <label>Password <input type="password" name="password" autocomplete="new-password" required></label>
+  </div>
+
+  <fieldset data-role="student" class="grid">
+    <legend>Student details</legend>
+    <label>Semester <input type="number" name="semester" min="1" max="8" value="{{ form.semester or 1 }}" required></label>
+    <label>Branch <input name="branch" value="{{ form.branch }}" maxlength="50" required></label>
+    <label>Section <input name="section" value="{{ form.section }}" maxlength="10" required></label>
+  </fieldset>
+
+  <fieldset data-role="faculty">
+    <legend>Courses taught (up to 5)</legend>
+    {% for i in range(5) %}
+    <div class="grid course-row">
+      <label>Course ID <input name="course_id" maxlength="20"></label>
+      <label>Course name <input name="course_name" maxlength="100"></label>
+    </div>
+    {% endfor %}
+    <p class="muted">Leave unused rows blank. Entering an existing course ID adds this person to that course.</p>
+  </fieldset>
+
+  <button class="button">Register user</button>
+</form>
+<script>
+  const role = document.getElementById('role');
+  function showRoleFields() {
+    document.querySelectorAll('[data-role]').forEach(set => {
+      set.hidden = set.disabled = set.dataset.role !== role.value;
+    });
+  }
+  role.addEventListener('change', showRoleFields);
+  showRoleFields();
+</script>
+{% endblock %}

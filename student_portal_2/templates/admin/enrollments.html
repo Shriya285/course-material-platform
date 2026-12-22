@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% from "macros.html" import empty %}
+{% block title %}Enrollments{% endblock %}
+{% block content %}
+{% for (course_id, course_name, faculty_name), students in groups.items() %}
+<details class="card" open>
+  <summary><strong>{{ course_name }}</strong> <span class="muted">{{ course_id }} · {{ faculty_name or 'No faculty' }} · {{ students|length }} enrolled</span></summary>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>SRN</th><th>Name</th><th>Semester</th><th>Branch</th><th>Section</th></tr></thead>
+      <tbody>
+        {% for s in students %}
+        <tr><td>{{ s.srn }}</td><td>{{ s.student_name }}</td><td>{{ s.semester }}</td><td>{{ s.branch }}</td><td>{{ s.section }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% else %}
+{{ empty("No enrollments yet.") }}
+{% endfor %}
+{% endblock %}
