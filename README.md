@@ -2,6 +2,8 @@
 
 A role-based course management portal for admins, faculty and students, built with Flask, MySQL, HTML and CSS. It began as a Database Management Systems course project.
 
+**[Live demo](https://student-portal-wmjy.onrender.com)**: sign in with a [demo login](#demo-logins). It runs on a free plan, so the first visit after a quiet spell takes about a minute.
+
 ![Student assignments page with grades, feedback and submission status](docs/screenshots/student-assignments.png)
 
 | Sign in | Faculty: all submissions | Admin: enrollments |
