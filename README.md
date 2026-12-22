@@ -1,6 +1,12 @@
-# Student Portal (course-material-platform)
+# Student Portal
 
-A course management portal built as a Database Management Systems project, using Python (Flask), MySQL, HTML and CSS.
+A role-based course management portal for admins, faculty and students, built with Flask, MySQL, HTML and CSS. It began as a Database Management Systems course project.
+
+![Student assignments page with grades, feedback and submission status](docs/screenshots/student-assignments.png)
+
+| Sign in | Faculty: all submissions | Admin: enrollments |
+| --- | --- | --- |
+| ![Sign-in page](docs/screenshots/login.png) | ![Submission statistics and table](docs/screenshots/faculty-submissions.png) | ![Enrollments by course](docs/screenshots/admin-enrollments.png) |
 
 ## Features
 
@@ -10,12 +16,40 @@ A course management portal built as a Database Management Systems project, using
 | Faculty | Share course material, set assignments, see their students, grade with feedback, export submissions as CSV, chat |
 | Student | See enrolled courses and timetable, download material, submit assignments, see grades, get notifications, chat |
 
+## Highlights
+
+- **Data integrity:** primary, foreign and unique keys; junction tables for many-to-many links; transactions for multi-step writes.
+- **Access control:** every page checks the role, and downloads and grading also check ownership.
+- **Security:** salted PBKDF2 password hashes, CSRF tokens, parameterised SQL and secrets kept in `.env`.
+
 ## Database
 
-`users` holds every account and its role. `students` extends it with semester, branch and section.
-`course_faculty` links courses to the faculty teaching them, and `student_courses` records each enrollment with the chosen faculty.
-`course_materials`, `assignments`, `assignment_submissions`, `notifications` and `chat_messages` hold the coursework.
+| Table | Holds |
+| --- | --- |
+| `users` | Every account and its role |
+| `students` | Semester, branch and section for student accounts |
+| `courses` | The course catalogue |
+| `course_faculty` | Which faculty teach which course |
+| `student_courses` | Each enrollment and the faculty member teaching that student |
+| `course_materials` | Files shared with a course |
+| `assignments` | Work set for a course, with deadlines |
+| `assignment_submissions` | One submission per student per assignment, with grade and feedback |
+| `notifications` | Messages to users |
+| `chat_messages` | Direct messages between students and faculty |
+
 The full definition is in [schema.sql](student_portal_2/schema.sql).
+
+## Project layout
+
+```
+student_portal_2/
+  app.py               routes, queries and access checks
+  schema.sql           database definition
+  seed.py              demo data
+  reset_passwords.py   upgrade for older accounts
+  templates/           HTML pages
+  static/style.css     styling
+```
 
 ## Run it
 
