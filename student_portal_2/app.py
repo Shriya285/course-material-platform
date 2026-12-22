@@ -6,6 +6,7 @@ from datetime import datetime
 from functools import wraps
 from typing import Dict, List, Optional
 
+import certifi
 import mysql.connector
 from dotenv import load_dotenv
 from flask import (Flask, Response, abort, flash, g, redirect, render_template,
@@ -21,6 +22,8 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+# Render sets RENDER=true and serves the site over HTTPS.
+app.config["SESSION_COOKIE_SECURE"] = bool(os.environ.get("RENDER"))
 
 MATERIAL_TYPES = {"pdf", "docx", "pptx"}
 ASSIGNMENT_TYPES = {"pdf", "docx"}
@@ -30,14 +33,23 @@ MAX_GRADE = 10
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
+def connection_settings():
+    settings = {
+        "host": os.environ.get("DB_HOST", "localhost"),
+        "port": int(os.environ.get("DB_PORT", 3306)),
+        "user": os.environ.get("DB_USER", "root"),
+        "password": os.environ.get("DB_PASSWORD", ""),
+    }
+    if os.environ.get("DB_SSL") == "1":  # hosted databases require an encrypted, verified connection
+        settings.update(ssl_ca=certifi.where(), ssl_verify_cert=True, ssl_verify_identity=True)
+    if os.environ.get("DB_TIMEZONE"):  # e.g. +05:30, so database timestamps match the app's clock
+        settings["time_zone"] = os.environ["DB_TIMEZONE"]
+    return settings
+
+
 def get_db_connection():
-    return mysql.connector.connect(
-        host=os.environ.get("DB_HOST", "localhost"),
-        port=int(os.environ.get("DB_PORT", 3306)),
-        user=os.environ.get("DB_USER", "root"),
-        password=os.environ.get("DB_PASSWORD", ""),
-        database=os.environ.get("DB_NAME", "student_portal_db"),
-    )
+    return mysql.connector.connect(database=os.environ.get("DB_NAME", "student_portal_db"),
+                                   **connection_settings())
 
 
 def db():

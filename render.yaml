@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: student-portal
+    runtime: python
+    plan: free
+    region: singapore
+    rootDir: student_portal_2
+    buildCommand: pip install -r requirements.txt
+    startCommand: python init_db.py && gunicorn app:app --bind 0.0.0.0:$PORT
+    healthCheckPath: /login
+    envVars:
+      - key: DB_HOST
+        sync: false
+      - key: DB_PORT
+        sync: false
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: DB_NAME
+        value: student_portal_db
+      - key: DB_SSL
+        value: "1"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: SEED_DEMO
+        value: "1"
+      - key: TZ
+        value: Asia/Kolkata
+      - key: DB_TIMEZONE
+        value: "+05:30"
+      - key: PYTHON_VERSION
+        value: 3.12.8

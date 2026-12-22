@@ -46,10 +46,21 @@ student_portal_2/
   app.py               routes, queries and access checks
   schema.sql           database definition
   seed.py              demo data
+  init_db.py           first-start setup for hosted deployments
   reset_passwords.py   upgrade for older accounts
   templates/           HTML pages
   static/style.css     styling
 ```
+
+## Deploy on Render
+
+[render.yaml](render.yaml) describes the web service. Render has no free MySQL, so the database is hosted separately, for example on [TiDB Cloud Starter](https://www.pingcap.com/tidb-cloud-starter/).
+
+1. Create a database cluster and note its host, port, user and password.
+2. In Render, choose **New > Blueprint**, connect this repository and enter those four values.
+3. On first start, [init_db.py](student_portal_2/init_db.py) creates the tables and adds the demo data.
+
+On Render's free plan the service sleeps after 15 idle minutes, so the next visit takes about a minute. Uploaded files are lost on every restart; the demo files are recreated.
 
 ## Run it
 
@@ -77,7 +88,7 @@ Created by `python seed.py`. Pick the matching role on the sign-in screen.
 | Faculty | `FAC001` | `Faculty@demo1` |
 | Student | `STU001` | `Student@demo1` |
 
-The other seeded accounts get random passwords. These logins are public, so never use them on a server others can reach.
+The other seeded accounts get random passwords. These logins are public: anyone who can reach the site can sign in with them, so keep only made-up data on a public demo.
 
 Passwords are stored as salted PBKDF2 hashes.
 
